@@ -5,8 +5,7 @@ import LeftSidebar from './LeftSidebar';
 import CentralPanel from './CentralPanel';
 import BottomConsole from './BottomConsole';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, Event as TauriEvent, unlisten } from '@tauri-apps/api/event';
-import { type WebviewWindow, getCurrent } from '@tauri-apps/api/webviewWindow'; // For devtools
+import { listen, Event as TauriEvent } from '@tauri-apps/api/event';
 
 import { 
     FileNode, AppSettings, LogMessage, Step, GenerationProgressPayload,
@@ -56,13 +55,14 @@ const MainLayout: React.FC = () => {
   const [splitDiffs, setSplitDiffs] = useState<string[]>([]);
   const [isLoadingSplitDiffs, setIsLoadingSplitDiffs] = useState<boolean>(false);
 
-  const centralPanelRef = useRef<any>(null);
-  const consoleHeight = useRef<number>(150); // For resizable console
+  // const centralPanelRef = useRef<any>(null); // If CentralPanel exposes methods via useImperativeHandle
   const isResizingConsole = useRef<boolean>(false);
+  const [currentConsoleHeight, setCurrentConsoleHeight] = useState<number>(150);
+
 
   const addLog = useCallback((message: string, type: LogMessage['type'] = 'info') => {
-    console.log(`[${type.toUpperCase()}] ${message}`); // Also log to dev console
-    setLogMessages(prev => [...prev.slice(-200), { message, type, timestamp: new Date().toLocaleTimeString() }]); // Keep last 200 logs
+    console.log(`[${type.toUpperCase()}] ${message}`); 
+    setLogMessages(prev => [...prev.slice(-200), { message, type, timestamp: new Date().toLocaleTimeString() }]);
   }, []);
 
   const requestContextMenuGeneration = useCallback(async () => {
@@ -79,13 +79,13 @@ const MainLayout: React.FC = () => {
     const getExcludedPathsRecursive = (nodes: FileNode[]): string[] => {
         let excluded: string[] = [];
         for (const node of nodes) {
-            if (node.excluded) { // If visually marked as excluded by user
+            if (node.excluded) { 
                 excluded.push(node.relPath);
-            } else if (node.isDir && node.children) { // Only recurse if not excluded itself
+            } else if (node.isDir && node.children) { 
                 excluded = excluded.concat(getExcludedPathsRecursive(node.children));
             }
         }
-        return Array.from(new Set(excluded)); // Unique paths
+        return Array.from(new Set(excluded));
     };
     const excludedPathsList = getExcludedPathsRecursive(fileTree);
 
@@ -111,35 +111,32 @@ const MainLayout: React.FC = () => {
     setLoadingError('');
     try {
       const treeData = await invoke<FileNode[]>('list_files', { dirPath });
-      // Initialize UI-specific properties (expanded, excluded)
       const initializeNodeUI = (nodes: FileNode[], parentPath: string | null = null): FileNode[] => {
           return nodes.map(node => ({
               ...node,
-              expanded: node.isDir ? (parentPath === null) : false, // Expand root by default
-              excluded: false, // Default to not excluded visually
+              expanded: node.isDir ? (parentPath === null) : false, 
+              excluded: false, 
               children: node.children ? initializeNodeUI(node.children, node.path) : undefined,
           }));
       };
       setFileTree(initializeNodeUI(treeData));
       addLog(`File tree loaded. Root items: ${treeData.length}`);
-      if (currentStep === 1) {
-         debouncedRequestContextMenuGeneration();
-      }
+      // Context generation is now triggered by useEffect watching fileTree, useGitignore, etc.
     } catch (err: any) {
       addLog(`Error loading file tree: ${err.toString()}`, 'error');
       setLoadingError(`Failed to load file tree: ${err.toString()}`);
       setFileTree([]);
     }
-  }, [addLog, currentStep, debouncedRequestContextMenuGeneration]);
+  }, [addLog]); // Removed currentStep and debouncedRequest from deps, it's called by other effects
 
   const selectProjectFolderHandler = async () => {
     try {
       const selected = await invoke<string>('select_directory');
       if (selected) {
-        if (projectRoot) { // If there was a previous project, stop its watcher
+        if (projectRoot && projectRoot !== "") { 
             await invoke('stop_file_watcher').catch(e => addLog(`Error stopping old watcher: ${e}`, 'warn'));
         }
-        setProjectRoot(selected);
+        setProjectRoot(selected); // This will trigger the useEffect for starting watcher
         addLog(`Project folder selected: ${selected}`);
         setFileTree([]); 
         setShotgunPromptContext('');
@@ -148,7 +145,7 @@ const MainLayout: React.FC = () => {
         setSteps(prev => prev.map(s => ({ ...s, completed: false })));
         setCurrentStep(1);
         await loadFileTree(selected); 
-        await invoke('start_file_watcher', { rootDir: selected });
+        // Watcher started by useEffect watching projectRoot
       }
     } catch (err: any) {
       addLog(`Error selecting directory: ${err.toString()}`, 'error');
@@ -186,55 +183,91 @@ const MainLayout: React.FC = () => {
     };
     setFileTree(prevTree => {
         const newTree = toggleRecursively(prevTree);
-        debouncedRequestContextMenuGeneration(); // Trigger context update
+        // Context regeneration is handled by useEffect watching fileTree
         return newTree;
     });
-  }, [debouncedRequestContextMenuGeneration]);
+  }, [addLog]);
 
 
   useEffect(() => {
-    const setupEventListeners = async () => {
-        const unlisteners = await Promise.all([
-            listen('shotgunContextGenerated', (event: TauriEvent<ShotgunContextGeneratedPayload>) => {
-                addLog(`Context generated (${event.payload.context.length} chars).`, 'success');
-                setShotgunPromptContext(event.payload.context);
-                setIsGeneratingContext(false);
-                setSteps(prev => prev.map(s => s.id === 1 ? { ...s, completed: true } : s));
-            }),
-            listen('shotgunContextError', (event: TauriEvent<ShotgunErrorPayload>) => {
-                addLog(`Error generating context: ${event.payload.error}`, 'error');
-                setShotgunPromptContext(`Error: ${event.payload.error}`);
-                setIsGeneratingContext(false);
-            }),
-            listen('shotgunContextGenerationProgress', (event: TauriEvent<GenerationProgressPayload>) => {
-                setGenerationProgress(event.payload);
-            }),
-            listen('projectFilesChanged', (event: TauriEvent<ProjectFilesChangedPayload>) => {
-                if (event.payload.rootDir === projectRoot && projectRoot !== "") { // Ensure it's for the current project
-                    addLog(`File change detected in ${projectRoot}. Reloading file tree.`, 'info');
-                    loadFileTree(projectRoot);
-                }
-            }),
-            listen('shotgunWatcherError', (event: TauriEvent<WatcherErrorPayload>) => {
-                addLog(`File watcher error: ${event.payload.error}`, 'error');
-            })
-        ]);
-        return () => {
-            unlisteners.forEach(unlistenFn => unlistenFn());
-        };
-    };
-    setupEventListeners();
-  }, [projectRoot, loadFileTree, addLog]); // Re-setup if projectRoot changes
+    let unlistenContextGeneratedFn: (() => void) | undefined;
+    let unlistenContextErrorFn: (() => void) | undefined;
+    let unlistenProgressFn: (() => void) | undefined;
+    let unlistenFileChangesFn: (() => void) | undefined;
+    let unlistenWatcherErrorFn: (() => void) | undefined;
 
-  useEffect(() => { // Trigger context gen when ignore settings change
-    if (projectRoot && fileTree.length > 0) {
-        debouncedRequestContextMenuGeneration();
+    const setupEventListeners = async () => {
+        unlistenContextGeneratedFn = await listen('shotgunContextGenerated', (event: TauriEvent<ShotgunContextGeneratedPayload>) => {
+            addLog(`Context generated (${event.payload.context.length} chars).`, 'success');
+            setShotgunPromptContext(event.payload.context);
+            setIsGeneratingContext(false);
+            setSteps(prev => prev.map(s => s.id === 1 ? { ...s, completed: true } : s));
+        });
+        unlistenContextErrorFn = await listen('shotgunContextError', (event: TauriEvent<ShotgunErrorPayload>) => {
+            addLog(`Error generating context: ${event.payload.error}`, 'error');
+            setShotgunPromptContext(`Error: ${event.payload.error}`);
+            setIsGeneratingContext(false);
+        });
+        unlistenProgressFn = await listen('shotgunContextGenerationProgress', (event: TauriEvent<GenerationProgressPayload>) => {
+            setGenerationProgress(event.payload);
+        });
+        unlistenFileChangesFn = await listen('projectFilesChanged', (event: TauriEvent<ProjectFilesChangedPayload>) => {
+            if (event.payload.rootDir === projectRoot && projectRoot !== "") { 
+                addLog(`File change detected in ${projectRoot}. Reloading file tree.`, 'info');
+                loadFileTree(projectRoot); // This will trigger context regeneration via its own effect
+            }
+        });
+        unlistenWatcherErrorFn = await listen('shotgunWatcherError', (event: TauriEvent<WatcherErrorPayload>) => {
+            addLog(`File watcher error: ${event.payload.error}`, 'error');
+        });
+    };
+    
+    setupEventListeners();
+
+    (async () => {
+        try {
+            const prRules = await invoke<string>('get_custom_prompt_rules');
+            setRulesContent(prRules); 
+        } catch (e: any) {
+            addLog(`Error loading initial prompt rules: ${e.toString()}`, 'error');
+        }
+    })();
+
+    return () => {
+      unlistenContextGeneratedFn?.();
+      unlistenContextErrorFn?.();
+      unlistenProgressFn?.();
+      unlistenFileChangesFn?.();
+      unlistenWatcherErrorFn?.();
+    };
+  }, [projectRoot, loadFileTree, addLog]); // Removed addLog from here as it's stable due to useCallback
+
+  useEffect(() => { // Start/Stop watcher when projectRoot changes
+    if (projectRoot) {
+        invoke('start_file_watcher', { rootDir: projectRoot })
+            .then(() => addLog(`File watcher started for ${projectRoot}`, 'info'))
+            .catch(e => addLog(`Error starting watcher for ${projectRoot}: ${e}`, 'error'));
+        return () => {
+            invoke('stop_file_watcher')
+                .then(() => addLog(`File watcher stopped for ${projectRoot}`, 'info'))
+                .catch(e => addLog(`Error stopping watcher for ${projectRoot}: ${e}`, 'error'));
+        };
     }
-  }, [useGitignore, useCustomIgnore, debouncedRequestContextMenuGeneration, projectRoot, fileTree.length]);
+  }, [projectRoot, addLog]);
+
+
+  useEffect(() => { 
+    if (projectRoot && fileTree.length > 0) { // Only trigger if there's a project and tree
+        debouncedRequestContextMenuGeneration();
+    } else if (!projectRoot) { // Clear context if project root is removed
+        setShotgunPromptContext('');
+        setIsGeneratingContext(false);
+        setGenerationProgress({current: 0, total: 0});
+    }
+  }, [useGitignore, useCustomIgnore, fileTree, projectRoot, debouncedRequestContextMenuGeneration]);
 
 
   const navigateToStep = (stepId: number) => {
-    // ... (navigation logic from previous MainLayout.vue, adapted for React state)
     const targetStep = steps.find(s => s.id === stepId);
     if (!targetStep) return;
 
@@ -278,7 +311,7 @@ const MainLayout: React.FC = () => {
         }
         break;
       case 'executePromptAndSplitDiff': 
-        if (payload && payload.gitDiff && payload.lineLimit >= 0) { // Allow 0 for no splitting
+        if (payload && typeof payload.gitDiff === 'string' && typeof payload.lineLimit === 'number' && payload.lineLimit >= 0) { 
           setShotgunGitDiff(payload.gitDiff);
           setSplitLineLimit(payload.lineLimit);
           setIsLoadingSplitDiffs(true);
@@ -298,7 +331,7 @@ const MainLayout: React.FC = () => {
             setIsLoadingSplitDiffs(false);
           }
         } else {
-          addLog("Invalid payload for preparing diff.", 'error');
+          addLog("Invalid payload for preparing diff. Ensure gitDiff is a string and lineLimit is a non-negative number.", 'error');
         }
         break;
       case 'applySinglePatchPart': 
@@ -310,15 +343,14 @@ const MainLayout: React.FC = () => {
                     diffString: payload.diffPart,
                 });
                 addLog(`Patch part applied successfully. File tree will refresh.`, 'success');
-                if (payload.markAsApplied) payload.markAsApplied();
+                if (payload.markAsApplied) payload.markAsApplied(); // Callback to update UI in Step4
                 // File watcher should pick up changes and trigger tree reload via projectFilesChanged event
             } catch (err: any) {
                 addLog(`Error applying patch part: ${err.toString()}`, 'error');
             }
         }
         break;
-      case 'patchAppliedSuccessfully': // Called by Step4 after successful application
-        // This might trigger a reload of the file tree if not already handled by watcher
+      case 'patchAppliedSuccessfully': 
         if (projectRoot) loadFileTree(projectRoot);
         break;
       case 'finishPatching': 
@@ -355,8 +387,7 @@ const MainLayout: React.FC = () => {
         try {
             await invoke('set_custom_ignore_rules', { rules: newRules });
             addLog("Custom ignore rules updated and saved.", "success");
-            // File tree and context will refresh due to watcher on use*Ignore states or explicit call
-            if (projectRoot) await loadFileTree(projectRoot); // Force reload after rule change
+            if (projectRoot) await loadFileTree(projectRoot); 
         } catch (e: any) {
             addLog(`Error saving custom ignore rules: ${e.toString()}`, 'error');
         }
@@ -371,7 +402,6 @@ const MainLayout: React.FC = () => {
     }
   };
 
-  // Console resizing logic
   const handleMouseDownResize = (e: React.MouseEvent) => {
     isResizingConsole.current = true;
     document.addEventListener('mousemove', handleMouseMoveResize);
@@ -384,10 +414,7 @@ const MainLayout: React.FC = () => {
     const newHeight = window.innerHeight - e.clientY;
     const minHeight = 50;
     const maxHeight = window.innerHeight * 0.7;
-    consoleHeight.current = Math.max(minHeight, Math.min(newHeight, maxHeight));
-    // Force re-render if needed, or ensure BottomConsole re-renders with new height prop
-    // Forcing a state update to trigger re-render of BottomConsole with new height
-    setLogMessages(prev => [...prev]); 
+    setCurrentConsoleHeight(Math.max(minHeight, Math.min(newHeight, maxHeight)));
   }, []);
 
   const handleMouseUpResize = useCallback(() => {
@@ -419,7 +446,7 @@ const MainLayout: React.FC = () => {
           onAddLog={addLog}
         />
         <CentralPanel
-          ref={centralPanelRef}
+          // ref={centralPanelRef} // Only if CentralPanel uses forwardRef and useImperativeHandle
           currentStep={currentStep}
           shotgunPromptContext={shotgunPromptContext}
           isGeneratingContext={isGeneratingContext}
@@ -446,7 +473,7 @@ const MainLayout: React.FC = () => {
         className="w-full h-2 bg-gray-300 dark:bg-gray-700 hover:bg-gray-400 dark:hover:bg-gray-600 cursor-row-resize select-none"
         title="Resize console height"
       />
-      <BottomConsole logMessages={logMessages} height={consoleHeight.current} />
+      <BottomConsole logMessages={logMessages} height={currentConsoleHeight} />
     </div>
   );
 };
